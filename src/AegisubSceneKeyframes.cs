@@ -1,4 +1,4 @@
-// AegisubSceneKeyframes.cs —— 逆向重写版
+﻿// AegisubSceneKeyframes.cs —— 逆向重写版
 //
 // 原程序（2026-11-18 编译的 AegisubSceneKeyframes.exe）源码已丢失，本文件是按
 // 反编译得到的字符串常量、方法表和 Aegisub 关键帧文件格式（keyframe format v1）
@@ -348,16 +348,28 @@ namespace AegisubSceneKeyframes
             IntPtr dialog;
             if (!WaitForFileDialog(out dialog, 4000)) return false;
 
-            IntPtr edit = FindFileNameEdit(dialog);
-            if (edit == IntPtr.Zero) return false;
-            if (!SetTextVerified(edit, keyframesPath))
-                SetWindowText(edit, keyframesPath);
+            Thread.Sleep(350);
+            if (!FillFileName(dialog, keyframesPath))
+            {
+                try { Clipboard.SetText(keyframesPath); } catch { }
+                MessageBox.Show(
+                    "关键帧已生成：\n" + keyframesPath + "\n\n" +
+                    "这个 Aegisub 的文件对话框不接受程序写入路径，已把路径复制到剪贴板。\n" +
+                    "在对话框里按 Ctrl+V，再回车即可。",
+                    "生成并加载转场关键帧", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return false;
+            }
 
             IntPtr open = FindOpenButton(dialog);
-            if (open != IntPtr.Zero) SendMessage(open, BM_CLICK, IntPtr.Zero, IntPtr.Zero);
-            return true;
-        }
+            if (open != IntPtr.Zero) PostMessage(open, BM_CLICK, IntPtr.Zero, IntPtr.Zero);
 
+            for (int i = 0; i < 60; i++)
+            {
+                Thread.Sleep(100);
+                if (!IsWindow(dialog)) return true;
+            }
+            return false;
+        }
         private const uint WM_COMMAND = 0x0111;
         private const uint BM_CLICK = 0x00F5;
         private const uint MF_BYPOSITION = 0x400;
@@ -388,6 +400,8 @@ namespace AegisubSceneKeyframes
         private static extern bool IsWindowVisible(IntPtr hWnd);
         [DllImport("user32.dll")]
         private static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string title);
+        [DllImport("user32.dll")]
+        private static extern bool IsWindow(IntPtr hWnd);
 
         private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
@@ -460,9 +474,57 @@ namespace AegisubSceneKeyframes
             return false;
         }
 
+
+        /// <summary>把路径写进文件名控件，写进去读回来一致才算成功。</summary>
+        private static bool FillFileName(IntPtr dialog, string path)
+        {
+            IntPtr comboEx = FindWindowEx(dialog, IntPtr.Zero, "ComboBoxEx32", null);
+            while (comboEx != IntPtr.Zero)
+            {
+                IntPtr combo = FindWindowEx(comboEx, IntPtr.Zero, "ComboBox", null);
+                if (combo != IntPtr.Zero)
+                {
+                    IntPtr inner = FindWindowEx(combo, IntPtr.Zero, "Edit", null);
+                    if (inner != IntPtr.Zero && TrySetText(inner, path)) return true;
+                }
+                comboEx = FindWindowEx(dialog, comboEx, "ComboBoxEx32", null);
+            }
+            IntPtr edit = FindWindowEx(dialog, IntPtr.Zero, "Edit", null);
+            while (edit != IntPtr.Zero)
+            {
+                if (TrySetText(edit, path)) return true;
+                edit = FindWindowEx(dialog, edit, "Edit", null);
+            }
+            return false;
+        }
+
+        private static bool TrySetText(IntPtr edit, string path)
+        {
+            for (int i = 0; i < 2; i++)
+            {
+                SetWindowText(edit, path);
+                Thread.Sleep(60);
+                var sb = new StringBuilder(1024);
+                GetWindowText(edit, sb, sb.Capacity);
+                if (sb.ToString() == path) return true;
+            }
+            return false;
+        }
+        /// <summary>文件名输入框：优先走 ComboBoxEx32 → ComboBox → Edit，找不到再退回第一个 Edit。</summary>
         private static IntPtr FindFileNameEdit(IntPtr dialog)
         {
+            IntPtr comboEx = FindWindowEx(dialog, IntPtr.Zero, "ComboBoxEx32", null);
+            if (comboEx != IntPtr.Zero)
+            {
+                IntPtr combo = FindWindowEx(comboEx, IntPtr.Zero, "ComboBox", null);
+                if (combo != IntPtr.Zero)
+                {
+                    IntPtr inner = FindWindowEx(combo, IntPtr.Zero, "Edit", null);
+                    if (inner != IntPtr.Zero) return inner;
+                }
+            }
             IntPtr edit = FindWindowEx(dialog, IntPtr.Zero, "Edit", null);
+            IntPtr first = edit;
             while (edit != IntPtr.Zero)
             {
                 var txt = new StringBuilder(512);
@@ -470,7 +532,7 @@ namespace AegisubSceneKeyframes
                 if (txt.ToString().Length > 0) return edit;
                 edit = FindWindowEx(dialog, edit, "Edit", null);
             }
-            return IntPtr.Zero;
+            return first;
         }
 
         private static IntPtr FindOpenButton(IntPtr dialog)
@@ -580,3 +642,8 @@ namespace AegisubSceneKeyframes
         }
     }
 }
+
+
+
+
+
