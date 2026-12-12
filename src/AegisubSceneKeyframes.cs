@@ -7,8 +7,9 @@
 // 流程：
 //   1. 读 %TEMP%\AegisubSceneKeyframes_job.txt（video= / ass=）
 //   2. 读同目录 config.ini（ffmpeg / ffprobe / threshold / mingap）
-//   3. ffprobe 取 fps 与该视频所有 packet 的 pts（用来把转场的 pts 映射成帧号）
-//   4. ffmpeg -vf "select='gt(scene,阈值)',showinfo" 扫全片，从 showinfo 行里抓 pts
+//   3. ffprobe 取 fps、时长与该视频所有 packet 的 pts（用来把转场的 pts 映射成帧号）
+//   4. ffmpeg -vf "select='gt(scene,阈值)',showinfo" 扫全片，从 showinfo 行里抓 pts，
+//      同时读 -progress 的 out_time_us 画进度条；可以中途取消（杀掉 ffmpeg）
 //   5. 相邻关键帧不足 mingap 帧的丢掉
 //   6. 写 "<ass 同名>_keyframes.txt"（# keyframe format v1 / fps / 帧号）
 //   7. 找到 Aegisub 主窗口，走「Video → Open Keyframes…」把文件载进去
@@ -32,7 +33,10 @@ namespace AegisubSceneKeyframes
     {
         private const string JobName = "AegisubSceneKeyframes_job.txt";
         private static readonly Regex PtsRx = new Regex(@"\bpts:\s*(-?\d+)", RegexOptions.Compiled);
-        private static readonly Regex PtsTimeRx = new Regex(@"\bpts_time:\s*([0-9.]+)", RegexOptions.Compiled);
+        private static readonly Regex OutTimeRx = new Regex(@"out_time_(?:us|ms)=(\d+)", RegexOptions.Compiled);
+
+        private static bool Cli;
+        private static volatile bool _cancelRequested;
 
         [STAThread]
         private static int Main(string[] args)
@@ -58,27 +62,31 @@ namespace AegisubSceneKeyframes
                 int minGap = (int)ParseDouble(Get(cfg, "mingap", "3"), 3);
                 if (minGap < 0) minGap = 0;
 
-                ShowStatus("读取视频信息…");
+                ShowStatus("读取视频信息…", 0);
                 double fps = GetFps(ffprobe, video);
                 if (fps <= 0) fps = 23.976;
-
-                List<long> packetPts = GetPacketPts(ffprobe, video);
                 double duration = GetDuration(ffprobe, video);
+                List<long> packetPts = GetPacketPts(ffprobe, video);
 
-                ShowStatus("检测转场中…");
+                ShowStatus("检测转场中…", 0);
                 string filter = "select='gt(scene," + threshold.ToString("0.###", CultureInfo.InvariantCulture) + ")',showinfo";
                 List<long> scenePts = DetectScenes(ffmpeg, video, filter, duration);
+
+                if (_cancelRequested)
+                {
+                    HideForm();
+                    if (Cli) Console.WriteLine("[cancel] 已取消。");
+                    else MessageBox.Show("已取消。", "生成并加载转场关键帧", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    return 0;
+                }
 
                 if (scenePts.Count == 0)
                 {
                     HideForm();
-                    MessageBox.Show(
-                        "没有检测到转场。可以把 config.ini 里的 threshold 调小（例如 0.20）再试。",
-                        "生成并加载转场关键帧", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                    return 0;
+                    return Fail("没有检测到转场。可以把 config.ini 里的 threshold 调小（例如 0.20）再试。");
                 }
 
-                ShowStatus("计算关键帧帧号…");
+                ShowStatus("计算关键帧帧号…", 100);
                 List<int> frames = MapFrames(scenePts, packetPts, fps, minGap);
 
                 string outPath = BuildOutputPath(ass);
@@ -89,7 +97,7 @@ namespace AegisubSceneKeyframes
                 bool loaded = TryLoadIntoAegisub(ass, outPath);
                 if (Cli)
                 {
-                    Console.WriteLine("[done] keyframes=" + outPath + " loaded=" + loaded);
+                    Console.WriteLine("[done] keyframes=" + outPath + " frames=" + frames.Count + " loaded=" + loaded);
                     return 0;
                 }
                 if (!loaded)
@@ -140,9 +148,9 @@ namespace AegisubSceneKeyframes
 
         // ---------------- ffprobe / ffmpeg ----------------
 
-        private static string RunCapture(string exe, string arguments)
+        private static ProcessStartInfo ProbeStartInfo(string exe, string arguments)
         {
-            var psi = new ProcessStartInfo(exe, arguments)
+            return new ProcessStartInfo(exe, arguments)
             {
                 UseShellExecute = false,
                 RedirectStandardOutput = true,
@@ -151,7 +159,11 @@ namespace AegisubSceneKeyframes
                 StandardOutputEncoding = Encoding.UTF8,
                 StandardErrorEncoding = Encoding.UTF8
             };
-            using (var p = Process.Start(psi))
+        }
+
+        private static string RunCapture(string exe, string arguments)
+        {
+            using (var p = Process.Start(ProbeStartInfo(exe, arguments)))
             {
                 string stdout = p.StandardOutput.ReadToEnd();
                 p.StandardError.ReadToEnd();
@@ -199,38 +211,58 @@ namespace AegisubSceneKeyframes
             return list;
         }
 
+        /// <summary>扫全片抓转场 pts；同时按 -progress 更新进度，可被取消。</summary>
         private static List<long> DetectScenes(string ffmpeg, string video, string filter, double duration)
         {
             var args = "-hide_banner -nostdin -nostats -loglevel info -progress pipe:1 -i \"" + video + "\"" +
                        " -map 0:v:0 -vf \"" + filter + "\" -an -sn -f null NUL";
 
-            var psi = new ProcessStartInfo(ffmpeg, args)
+            var hits = new List<long>();
+            var psi = ProbeStartInfo(ffmpeg, args);
+
+            var p = new Process { StartInfo = psi };
+            p.ErrorDataReceived += (s, e) =>
             {
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                CreateNoWindow = true,
-                StandardOutputEncoding = Encoding.UTF8,
-                StandardErrorEncoding = Encoding.UTF8
+                if (e.Data == null) return;
+                Match m = PtsRx.Match(e.Data);
+                if (m.Success)
+                {
+                    lock (hits) hits.Add(long.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture));
+                }
+            };
+            p.OutputDataReceived += (s, e) =>
+            {
+                if (e.Data == null) return;
+                Match m = OutTimeRx.Match(e.Data);
+                if (m.Success && duration > 0)
+                {
+                    double sec = double.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture) / 1e6;   // us
+                    int pct = (int)Math.Max(0, Math.Min(100, sec / duration * 100));
+                    ShowStatus("检测转场中…", pct);
+                }
             };
 
-            var hits = new List<long>();
-            using (var p = Process.Start(psi))
+            p.Start();
+            p.BeginErrorReadLine();
+            p.BeginOutputReadLine();
+
+            while (!p.HasExited)
             {
-                // showinfo 走 stderr；-progress 走 stdout
-                while (!p.StandardError.EndOfStream)
-                {
-                    string line = p.StandardError.ReadLine();
-                    if (line == null) break;
-                    Match m = PtsRx.Match(line);
-                    if (m.Success)
-                        hits.Add(long.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture));
-                }
-                p.WaitForExit();
-                if (p.ExitCode != 0 && hits.Count == 0)
-                    throw new InvalidOperationException("ffmpeg 检测失败（退出码 " + p.ExitCode + "）。");
+                if (_cancelRequested) TryKill(p);
+                Application.DoEvents();
+                Thread.Sleep(50);
             }
+            p.WaitForExit();
+
+            if (_cancelRequested) return hits;
+            if (p.ExitCode != 0 && hits.Count == 0)
+                throw new InvalidOperationException("ffmpeg 检测失败（退出码 " + p.ExitCode + "）。");
             return hits;
+        }
+
+        private static void TryKill(Process p)
+        {
+            try { if (!p.HasExited) p.Kill(); } catch { }
         }
 
         // ---------------- 帧号映射 ----------------
@@ -307,16 +339,19 @@ namespace AegisubSceneKeyframes
             IntPtr menu = GetMenu(hwnd);
             if (menu == IntPtr.Zero) return false;
 
-            int videoMenu = FindMenuCommand(menu, hwnd, "Open Keyframes");
-            if (videoMenu < 0) return false;
+            int cmd = FindMenuCommand(menu, "Open Keyframes", 0);
+            if (cmd < 0) cmd = FindMenuCommand(menu, "打开关键帧", 0);
+            if (cmd < 0) return false;
 
-            PostMessage(hwnd, WM_COMMAND, new IntPtr(videoMenu), IntPtr.Zero);
+            PostMessage(hwnd, WM_COMMAND, new IntPtr(cmd), IntPtr.Zero);
+
             IntPtr dialog;
-            if (!WaitForFileDialog(out dialog, 3000)) return false;
+            if (!WaitForFileDialog(out dialog, 4000)) return false;
 
             IntPtr edit = FindFileNameEdit(dialog);
             if (edit == IntPtr.Zero) return false;
-            SetWindowText(edit, keyframesPath);
+            if (!SetTextVerified(edit, keyframesPath))
+                SetWindowText(edit, keyframesPath);
 
             IntPtr open = FindOpenButton(dialog);
             if (open != IntPtr.Zero) SendMessage(open, BM_CLICK, IntPtr.Zero, IntPtr.Zero);
@@ -343,10 +378,10 @@ namespace AegisubSceneKeyframes
         private static extern IntPtr SendMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern bool SetWindowText(IntPtr hWnd, string text);
-        [DllImport("user32.dll")]
-        private static extern bool EnumWindows(EnumWindowsProc cb, IntPtr lParam);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int max);
+        [DllImport("user32.dll")]
+        private static extern bool EnumWindows(EnumWindowsProc cb, IntPtr lParam);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern int GetClassName(IntPtr hWnd, StringBuilder text, int max);
         [DllImport("user32.dll")]
@@ -368,22 +403,22 @@ namespace AegisubSceneKeyframes
                 var title = new StringBuilder(512);
                 GetWindowText(h, title, title.Capacity);
                 string t = title.ToString();
-                if (cls.ToString().IndexOf("Aegisub", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                    t.IndexOf("Aegisub", StringComparison.OrdinalIgnoreCase) >= 0)
+                bool isAegisub = cls.ToString().IndexOf("Aegisub", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                 t.IndexOf("Aegisub", StringComparison.OrdinalIgnoreCase) >= 0;
+                if (isAegisub && (want.Length == 0 || t.IndexOf(want, StringComparison.OrdinalIgnoreCase) >= 0))
                 {
-                    if (want.Length == 0 || t.IndexOf(want, StringComparison.OrdinalIgnoreCase) >= 0)
-                    {
-                        found = h;
-                        return false;
-                    }
+                    found = h;
+                    return false;
                 }
                 return true;
             }, IntPtr.Zero);
             return found;
         }
 
-        private static int FindMenuCommand(IntPtr menu, IntPtr hwnd, string text)
+        /// <summary>递归遍历菜单树找命令（原版 WalkMenu 的做法）。</summary>
+        private static int FindMenuCommand(IntPtr menu, string text, int depth)
         {
+            if (depth > 4) return -1;
             int count = GetMenuItemCount(menu);
             for (int i = 0; i < count; i++)
             {
@@ -394,8 +429,18 @@ namespace AegisubSceneKeyframes
                 {
                     var sb = new StringBuilder(256);
                     GetMenuString(sub, (uint)j, sb, sb.Capacity, MF_BYPOSITION);
-                    if (sb.ToString().IndexOf(text, StringComparison.OrdinalIgnoreCase) >= 0)
-                        return (int)GetMenuItemID(sub, j);
+                    string label = sb.ToString().Replace("&", "");
+                    if (label.IndexOf(text, StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        uint id = GetMenuItemID(sub, j);
+                        if (id != 0xFFFFFFFF && id != 0) return (int)id;
+                    }
+                    IntPtr deeper = GetSubMenu(sub, j);
+                    if (deeper != IntPtr.Zero)
+                    {
+                        int hit = FindMenuCommand(deeper, text, depth + 1);
+                        if (hit >= 0) return hit;
+                    }
                 }
             }
             return -1;
@@ -420,8 +465,6 @@ namespace AegisubSceneKeyframes
             IntPtr edit = FindWindowEx(dialog, IntPtr.Zero, "Edit", null);
             while (edit != IntPtr.Zero)
             {
-                var cls = new StringBuilder(64);
-                GetClassName(edit, cls, cls.Capacity);
                 var txt = new StringBuilder(512);
                 GetWindowText(edit, txt, txt.Capacity);
                 if (txt.ToString().Length > 0) return edit;
@@ -445,64 +488,95 @@ namespace AegisubSceneKeyframes
             return IntPtr.Zero;
         }
 
-        // ---------------- 极简状态窗口 ----------------
-
-        private static bool Cli;
-        private static Form _form;
-        private static Label _label;
-
-        private static void ShowStatus(string text)
+        /// <summary>写入后读回校验，防止对话框还没准备好就点 Open。</summary>
+        private static bool SetTextVerified(IntPtr edit, string text)
         {
-            if (Cli) { Console.WriteLine("[status] " + text); return; }
-            ShowStatusGui(text);
+            for (int i = 0; i < 3; i++)
+            {
+                SetWindowText(edit, text);
+                Thread.Sleep(60);
+                var sb = new StringBuilder(1024);
+                GetWindowText(edit, sb, sb.Capacity);
+                if (sb.ToString() == text) return true;
+            }
+            return false;
         }
 
-        private static void ShowStatusGui(string text)
+        // ---------------- 状态窗口 ----------------
+
+        private static Form _form;
+        private static Label _label;
+        private static ProgressBar _bar;
+
+        private static void ShowStatus(string text, int percent)
         {
-            if (_form == null)
+            if (Cli)
             {
-                _form = new Form
-                {
-                    Text = "生成并加载转场关键帧",
-                    Width = 380,
-                    Height = 120,
-                    FormBorderStyle = FormBorderStyle.FixedDialog,
-                    StartPosition = FormStartPosition.CenterScreen,
-                    MaximizeBox = false,
-                    MinimizeBox = false,
-                    TopMost = true
-                };
-                _label = new Label { Dock = DockStyle.Fill, TextAlign = System.Drawing.ContentAlignment.MiddleCenter, Text = text };
-                _form.Controls.Add(_label);
-                _form.Show();
+                Console.WriteLine("[status] " + text + (percent > 0 ? " " + percent + "%" : ""));
+                return;
             }
+            if (_form == null) BuildForm();
             if (_label != null) _label.Text = text;
+            if (_bar != null) _bar.Value = Math.Max(0, Math.Min(100, percent));
             Application.DoEvents();
+        }
+
+        private static void BuildForm()
+        {
+            _form = new Form
+            {
+                Text = "生成并加载转场关键帧",
+                ClientSize = new System.Drawing.Size(400, 130),
+                FormBorderStyle = FormBorderStyle.FixedDialog,
+                StartPosition = FormStartPosition.CenterScreen,
+                MaximizeBox = false,
+                MinimizeBox = false,
+                TopMost = true
+            };
+            _label = new Label
+            {
+                Text = "准备中…",
+                Left = 16,
+                Top = 16,
+                Width = 368,
+                Height = 24
+            };
+            _bar = new ProgressBar
+            {
+                Left = 16,
+                Top = 48,
+                Width = 368,
+                Height = 18,
+                Minimum = 0,
+                Maximum = 100
+            };
+            var cancel = new Button
+            {
+                Text = "取消",
+                Left = 304,
+                Top = 84,
+                Width = 80,
+                Height = 28
+            };
+            cancel.Click += delegate { _cancelRequested = true; };
+            _form.Controls.Add(_label);
+            _form.Controls.Add(_bar);
+            _form.Controls.Add(cancel);
+            _form.Show();
         }
 
         private static void HideForm()
         {
             if (Cli) return;
-            HideFormGui();
-        }
-
-        private static void HideFormGui()
-        {
             if (_form != null) { _form.Hide(); _form.Dispose(); _form = null; }
         }
 
         private static int Fail(string message)
         {
-            if (Cli) { Console.WriteLine("[error] " + message); return 1; }
-            return FailGui(message);
-        }
-
-        private static int FailGui(string message)
-        {
             HideForm();
+            if (Cli) { Console.WriteLine("[error] " + message); return 1; }
             MessageBox.Show(message, "生成并加载转场关键帧", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return 1;
         }
     }
 }
-
