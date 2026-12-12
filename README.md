@@ -82,17 +82,27 @@ fps 60
 
 ## 源码说明
 
-原版 exe 是 2026-11-18 编译的，**源码已丢失**。本仓库的 C# 是按反编译得到的字符串常量与方法表重写的等价实现，过程记在 [docs/逆向记录.md](docs/逆向记录.md)。
+原版 exe 编译于 2026-11-18，源码丢失。后来用 ILSpy 反编译把源码取回来了：
 
-行为上对齐原版：
+```bash
+dotnet tool install --global ilspycmd --version 9.1.0.7988
+ilspycmd -o decompiled AegisubSceneKeyframes.exe
+```
 
-- 任务文件 / config.ini 的键名与默认值
-- ffprobe 的两条命令、ffmpeg 的滤镜串
-- `# keyframe format v1` 文件头与 `fps` 行
-- 菜单项按英文 "Open Keyframes" 查找，找不到再试「打开关键帧」；支持递归子菜单
-- 写对话框路径后**读回校验**再点 Open
+`src/AegisubSceneKeyframes.cs` 就是反编译结果，做了两处纯语法降级让它能用 .NET Framework 自带的老 csc 编译：
+
+1. `out var x` → 先声明再 `out x`（C# 5 不支持内联声明）
+2. `using Process p = ...;` → 普通声明（C# 8 的 using 声明）
+
+逻辑一行没动。编译出的 exe 放进 Aegisub 实测：检测、写文件、开对话框、填路径、载入、关对话框全流程通过，`last_run.log` 记到 `loaded ok`。
+
+## 关键实现（原版就是这么写的）
+
+- 对话框按 **Aegisub 的进程号**等：`WaitForFileDialog(pid, 6000)`
+- 文件名输入框用 **UI Automation 的 ValuePattern** 写值（失败再退回 `SetWindowText`），写完读回校验，最多 8 次
+- 「打开」按钮用 **`SendMessage(BM_CLICK)`**（同步），不是 `PostMessage`
+- 关键帧文件写到**视频所在目录**：`<视频名>_keyframes.txt`
 
 ## 许可
 
 [MIT](LICENSE)
-

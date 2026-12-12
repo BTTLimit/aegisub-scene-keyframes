@@ -1,649 +1,944 @@
-﻿// AegisubSceneKeyframes.cs —— 逆向重写版
-//
-// 原程序（2026-11-18 编译的 AegisubSceneKeyframes.exe）源码已丢失，本文件是按
-// 反编译得到的字符串常量、方法表和 Aegisub 关键帧文件格式（keyframe format v1）
-// 重写的等价实现。
-//
-// 流程：
-//   1. 读 %TEMP%\AegisubSceneKeyframes_job.txt（video= / ass=）
-//   2. 读同目录 config.ini（ffmpeg / ffprobe / threshold / mingap）
-//   3. ffprobe 取 fps、时长与该视频所有 packet 的 pts（用来把转场的 pts 映射成帧号）
-//   4. ffmpeg -vf "select='gt(scene,阈值)',showinfo" 扫全片，从 showinfo 行里抓 pts，
-//      同时读 -progress 的 out_time_us 画进度条；可以中途取消（杀掉 ffmpeg）
-//   5. 相邻关键帧不足 mingap 帧的丢掉
-//   6. 写 "<ass 同名>_keyframes.txt"（# keyframe format v1 / fps / 帧号）
-//   7. 找到 Aegisub 主窗口，走「Video → Open Keyframes…」把文件载进去
-//
-// 编译：build.cmd（用 .NET Framework 自带的 csc.exe）
-
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Drawing;
 using System.Globalization;
 using System.IO;
+using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
+using System.Windows.Automation;
 using System.Windows.Forms;
 
-namespace AegisubSceneKeyframes
+[assembly: CompilationRelaxations(8)]
+[assembly: RuntimeCompatibility(WrapNonExceptionThrows = true)]
+[assembly: AssemblyVersion("0.0.0.0")]
+internal static class Program
 {
-    internal static class Program
-    {
-        private const string JobName = "AegisubSceneKeyframes_job.txt";
-        private static readonly Regex PtsRx = new Regex(@"\bpts:\s*(-?\d+)", RegexOptions.Compiled);
-        private static readonly Regex OutTimeRx = new Regex(@"out_time_(?:us|ms)=(\d+)", RegexOptions.Compiled);
+	private struct Cut
+	{
+		public long Pts;
 
-        private static bool Cli;
-        private static volatile bool _cancelRequested;
+		public double Time;
+	}
 
-        [STAThread]
-        private static int Main(string[] args)
-        {
-            Cli = Array.IndexOf(args, "--cli") >= 0;
-            try
-            {
-                string baseDir = AppDomain.CurrentDomain.BaseDirectory;
-                string jobPath = Path.Combine(Path.GetTempPath(), JobName);
+	private delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr lParam);
 
-                var job = ReadKeyValues(jobPath);
-                string video, ass;
-                if (!job.TryGetValue("video", out video) || string.IsNullOrEmpty(video))
-                    return Fail("任务文件里没有视频路径。\n\n" + jobPath);
-                if (!File.Exists(video))
-                    return Fail("视频文件不存在：\n\n" + video);
-                job.TryGetValue("ass", out ass);
+	private const uint WM_COMMAND = 273u;
 
-                var cfg = ReadKeyValues(Path.Combine(baseDir, "config.ini"));
-                string ffmpeg = Get(cfg, "ffmpeg", "ffmpeg.exe");
-                string ffprobe = Get(cfg, "ffprobe", "ffprobe.exe");
-                double threshold = ParseDouble(Get(cfg, "threshold", "0.30"), 0.30);
-                int minGap = (int)ParseDouble(Get(cfg, "mingap", "3"), 3);
-                if (minGap < 0) minGap = 0;
+	private const uint BM_CLICK = 245u;
 
-                ShowStatus("读取视频信息…", 0);
-                double fps = GetFps(ffprobe, video);
-                if (fps <= 0) fps = 23.976;
-                double duration = GetDuration(ffprobe, video);
-                List<long> packetPts = GetPacketPts(ffprobe, video);
+	private const uint MF_BYPOSITION = 1024u;
 
-                ShowStatus("检测转场中…", 0);
-                string filter = "select='gt(scene," + threshold.ToString("0.###", CultureInfo.InvariantCulture) + ")',showinfo";
-                List<long> scenePts = DetectScenes(ffmpeg, video, filter, duration);
+	private static Form form;
 
-                if (_cancelRequested)
-                {
-                    HideForm();
-                    if (Cli) Console.WriteLine("[cancel] 已取消。");
-                    else MessageBox.Show("已取消。", "生成并加载转场关键帧", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                    return 0;
-                }
+	private static ProgressBar bar;
 
-                if (scenePts.Count == 0)
-                {
-                    HideForm();
-                    return Fail("没有检测到转场。可以把 config.ini 里的 threshold 调小（例如 0.20）再试。");
-                }
+	private static Label statusLabel;
 
-                ShowStatus("计算关键帧帧号…", 100);
-                List<int> frames = MapFrames(scenePts, packetPts, fps, minGap);
+	private static volatile bool cancelRequested;
 
-                string outPath = BuildOutputPath(ass);
-                if (!WriteKeyframes(outPath, fps, frames))
-                    return Fail("写关键帧文件失败：\n\n" + outPath);
+	private static string logPath;
 
-                HideForm();
-                bool loaded = TryLoadIntoAegisub(ass, outPath);
-                if (Cli)
-                {
-                    Console.WriteLine("[done] keyframes=" + outPath + " frames=" + frames.Count + " loaded=" + loaded);
-                    return 0;
-                }
-                if (!loaded)
-                {
-                    MessageBox.Show(
-                        "关键帧已生成：\n" + outPath + "\n\n但没有找到 Aegisub 窗口，" +
-                        "请手动用「视频 → 打开关键帧…」载入。",
-                        "生成并加载转场关键帧", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                }
-                return 0;
-            }
-            catch (Exception ex)
-            {
-                return Fail(ex.Message);
-            }
-        }
+	private static void Log(string message)
+	{
+		try
+		{
+			if (logPath == null)
+			{
+				logPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "last_run.log");
+			}
+			File.AppendAllText(logPath, DateTime.Now.ToString("HH:mm:ss.fff") + "  " + message + "\r\n", new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+		}
+		catch
+		{
+		}
+	}
 
-        // ---------------- 配置 / 任务文件 ----------------
+	[STAThread]
+	private static void Main()
+	{
+		try
+		{
+			Run();
+		}
+		catch (Exception ex)
+		{
+			Log("FATAL: " + ex);
+			CloseForm();
+			MessageBox.Show("生成转场关键帧失败：\n\n" + ex.Message, "转场关键帧", MessageBoxButtons.OK, MessageBoxIcon.Hand);
+		}
+	}
 
-        private static Dictionary<string, string> ReadKeyValues(string path)
-        {
-            var d = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            if (!File.Exists(path)) return d;
-            foreach (string raw in File.ReadAllLines(path, Encoding.UTF8))
-            {
-                string line = raw.Trim();
-                if (line.Length == 0 || line[0] == '#' || line[0] == ';') continue;
-                int eq = line.IndexOf('=');
-                if (eq <= 0) continue;
-                string k = line.Substring(0, eq).Trim();
-                string v = line.Substring(eq + 1).Trim().Trim('"');
-                if (k.Length > 0) d[k] = v;
-            }
-            return d;
-        }
+	private static void Run()
+	{
+		string text = Path.Combine(Path.GetTempPath(), "AegisubSceneKeyframes_job.txt");
+		if (!File.Exists(text))
+		{
+			throw new Exception("找不到任务文件：\n" + text);
+		}
+		Dictionary<string, string> map = ReadKeyValues(text);
+		string text2 = Get(map, "video");
+		if (string.IsNullOrEmpty(text2))
+		{
+			throw new Exception("任务文件里没有视频路径。");
+		}
+		if (!File.Exists(text2))
+		{
+			throw new Exception("视频文件不存在：\n" + text2);
+		}
+		string text3 = Get(map, "ass");
+		Log("job video=[" + text2 + "] ass=[" + text3 + "]");
+		string baseDirectory = AppDomain.CurrentDomain.BaseDirectory;
+		Dictionary<string, string> map2 = ReadKeyValues(Path.Combine(baseDirectory, "config.ini"));
+		string text4 = Get(map2, "ffmpeg");
+		if (string.IsNullOrEmpty(text4) || !File.Exists(text4))
+		{
+			text4 = "ffmpeg.exe";
+		}
+		double threshold = ParseDouble(Get(map2, "threshold"), 0.3);
+		int minGap = (int)ParseDouble(Get(map2, "mingap"), 3.0);
+		string text5 = Path.Combine(Path.GetDirectoryName(text4) ?? string.Empty, "ffprobe.exe");
+		if (!File.Exists(text5))
+		{
+			text5 = "ffprobe.exe";
+		}
+		CreateForm();
+		try
+		{
+			ShowStatus("读取视频信息…", 0);
+			double duration = GetDuration(text5, text2);
+			double fps = GetFps(text5, text2);
+			ShowStatus("检测转场中…", 2);
+			string stderrDump;
+			List<Cut> list = DetectScenes(text4, text2, threshold, duration, out stderrDump);
+			if (list.Count == 0)
+			{
+				throw new Exception("没有检测到转场。可以把 config.ini 里的 threshold 调小（例如 0.20）再试。");
+			}
+			ShowStatus("计算关键帧帧号…", 96);
+			List<int> list2 = MapFrames(text5, text2, list, fps, minGap);
+			Log("cuts=" + list.Count + " frames=" + string.Join(",", list2.ToArray()));
+			string text6 = BuildOutputPath(text2);
+			WriteKeyframes(text6, list2);
+			Log("written " + text6);
+			ShowStatus("载入关键帧…", 99);
+			HideForm();
+			IntPtr intPtr = FindAegisubWindow(text3);
+			Log("aegisub hwnd=" + intPtr.ToInt64());
+			if (intPtr == IntPtr.Zero)
+			{
+				throw new Exception("找不到 Aegisub 主窗口。请确认 Aegisub 正在运行。");
+			}
+			string error;
+			if (!LoadKeyframes(intPtr, text6, out error))
+			{
+				throw new Exception(error + "\n\n关键帧文件已生成，可以手动载入：\n" + text6);
+			}
+		}
+		finally
+		{
+			CloseForm();
+		}
+	}
 
-        private static string Get(Dictionary<string, string> d, string key, string fallback)
-        {
-            string v;
-            return d.TryGetValue(key, out v) && !string.IsNullOrEmpty(v) ? v : fallback;
-        }
+	private static Dictionary<string, string> ReadKeyValues(string path)
+	{
+		Dictionary<string, string> dictionary = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+		if (!File.Exists(path))
+		{
+			return dictionary;
+		}
+		string[] array = File.ReadAllLines(path, Encoding.UTF8);
+		foreach (string text in array)
+		{
+			string text2 = text.Trim();
+			if (text2.Length != 0 && text2[0] != '#' && text2[0] != ';')
+			{
+				int num = text2.IndexOf('=');
+				if (num > 0)
+				{
+					dictionary[text2.Substring(0, num).Trim()] = text2.Substring(num + 1).Trim();
+				}
+			}
+		}
+		return dictionary;
+	}
 
-        private static double ParseDouble(string s, double fallback)
-        {
-            double v;
-            return double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out v) ? v : fallback;
-        }
+	private static string Get(Dictionary<string, string> map, string key)
+	{
+		string value;
+		return map.TryGetValue(key, out value) ? value : string.Empty;
+	}
 
-        // ---------------- ffprobe / ffmpeg ----------------
+	private static double ParseDouble(string text, double fallback)
+	{
+		double result;
+		if (!string.IsNullOrEmpty(text) && double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out result))
+		{
+			return result;
+		}
+		return fallback;
+	}
 
-        private static ProcessStartInfo ProbeStartInfo(string exe, string arguments)
-        {
-            return new ProcessStartInfo(exe, arguments)
-            {
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                CreateNoWindow = true,
-                StandardOutputEncoding = Encoding.UTF8,
-                StandardErrorEncoding = Encoding.UTF8
-            };
-        }
+	private static string Q(string value)
+	{
+		return "\"" + value.Replace("\"", "\\\"") + "\"";
+	}
 
-        private static string RunCapture(string exe, string arguments)
-        {
-            using (var p = Process.Start(ProbeStartInfo(exe, arguments)))
-            {
-                string stdout = p.StandardOutput.ReadToEnd();
-                p.StandardError.ReadToEnd();
-                p.WaitForExit();
-                return stdout;
-            }
-        }
+	private static string RunCapture(string exe, string arguments)
+	{
+		ProcessStartInfo processStartInfo = new ProcessStartInfo(exe, arguments);
+		processStartInfo.UseShellExecute = false;
+		processStartInfo.CreateNoWindow = true;
+		processStartInfo.RedirectStandardOutput = true;
+		processStartInfo.RedirectStandardError = true;
+		processStartInfo.StandardOutputEncoding = Encoding.UTF8;
+		processStartInfo.StandardErrorEncoding = Encoding.UTF8;
+		ProcessStartInfo startInfo = processStartInfo;
+		Process process = new Process();
+		process.StartInfo = startInfo;
+		Process process2 = process;
+		StringBuilder stdout = new StringBuilder();
+		process2.OutputDataReceived += delegate(object s, DataReceivedEventArgs e)
+		{
+			if (e.Data != null)
+			{
+				lock (stdout)
+				{
+					stdout.AppendLine(e.Data);
+				}
+			}
+		};
+		process2.ErrorDataReceived += delegate
+		{
+		};
+		process2.Start();
+		process2.BeginOutputReadLine();
+		process2.BeginErrorReadLine();
+		while (!process2.WaitForExit(100))
+		{
+			Application.DoEvents();
+			if (cancelRequested)
+			{
+				TryKill(process2);
+				break;
+			}
+		}
+		process2.WaitForExit();
+		return stdout.ToString();
+	}
 
-        private static double GetFps(string ffprobe, string video)
-        {
-            string text = RunCapture(ffprobe,
-                "-v error -select_streams v:0 -show_entries stream=r_frame_rate -of default=nw=1:nk=1 \"" + video + "\"");
-            string token = text.Split('\n')[0].Trim();
-            if (token.Contains("/"))
-            {
-                string[] parts = token.Split('/');
-                double a, b;
-                if (double.TryParse(parts[0], NumberStyles.Float, CultureInfo.InvariantCulture, out a) &&
-                    double.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out b) && b > 0)
-                    return a / b;
-            }
-            return ParseDouble(token, 0);
-        }
+	private static void TryKill(Process process)
+	{
+		try
+		{
+			if (!process.HasExited)
+			{
+				process.Kill();
+			}
+		}
+		catch
+		{
+		}
+	}
 
-        private static double GetDuration(string ffprobe, string video)
-        {
-            string text = RunCapture(ffprobe,
-                "-v error -select_streams v:0 -show_entries format=duration -of default=nw=1:nk=1 \"" + video + "\"");
-            return ParseDouble(text.Split('\n')[0].Trim(), 0);
-        }
+	private static double GetDuration(string ffprobe, string video)
+	{
+		string text = RunCapture(ffprobe, "-v error -show_entries format=duration -of default=nw=1:nk=1 " + Q(video));
+		double result;
+		if (double.TryParse(text.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out result))
+		{
+			return result;
+		}
+		return 0.0;
+	}
 
-        private static List<long> GetPacketPts(string ffprobe, string video)
-        {
-            string text = RunCapture(ffprobe,
-                "-v error -select_streams v:0 -show_entries packet=pts -of csv=p=0 \"" + video + "\"");
-            var list = new List<long>();
-            foreach (string line in text.Split('\n'))
-            {
-                long v;
-                string s = line.Trim().TrimEnd(',');
-                if (s.Length > 0 && long.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out v))
-                    list.Add(v);
-            }
-            list.Sort();
-            return list;
-        }
+	private static double GetFps(string ffprobe, string video)
+	{
+		string text = RunCapture(ffprobe, "-v error -select_streams v:0 -show_entries stream=r_frame_rate -of default=nw=1:nk=1 " + Q(video));
+		string text2 = text.Trim();
+		int num = text2.IndexOf('/');
+		double result; double result2;
+		if (num > 0 && double.TryParse(text2.Substring(0, num), NumberStyles.Float, CultureInfo.InvariantCulture, out result) && double.TryParse(text2.Substring(num + 1), NumberStyles.Float, CultureInfo.InvariantCulture, out result2) && result2 != 0.0)
+		{
+			return result / result2;
+		}
+		double result3;
+		if (double.TryParse(text2, NumberStyles.Float, CultureInfo.InvariantCulture, out result3))
+		{
+			return result3;
+		}
+		return 0.0;
+	}
 
-        /// <summary>扫全片抓转场 pts；同时按 -progress 更新进度，可被取消。</summary>
-        private static List<long> DetectScenes(string ffmpeg, string video, string filter, double duration)
-        {
-            var args = "-hide_banner -nostdin -nostats -loglevel info -progress pipe:1 -i \"" + video + "\"" +
-                       " -map 0:v:0 -vf \"" + filter + "\" -an -sn -f null NUL";
+	private static List<Cut> DetectScenes(string ffmpeg, string video, double threshold, double duration, out string stderrDump)
+	{
+		string value = "select='gt(scene," + threshold.ToString("0.####", CultureInfo.InvariantCulture) + ")',showinfo";
+		string arguments = "-hide_banner -nostdin -nostats -loglevel info -progress pipe:1 -i " + Q(video) + " -map 0:v:0 -vf " + Q(value) + " -an -sn -f null NUL";
+		ProcessStartInfo processStartInfo = new ProcessStartInfo(ffmpeg, arguments);
+		processStartInfo.UseShellExecute = false;
+		processStartInfo.CreateNoWindow = true;
+		processStartInfo.RedirectStandardOutput = true;
+		processStartInfo.RedirectStandardError = true;
+		processStartInfo.StandardOutputEncoding = Encoding.UTF8;
+		processStartInfo.StandardErrorEncoding = Encoding.UTF8;
+		ProcessStartInfo startInfo = processStartInfo;
+		StringBuilder stderr = new StringBuilder();
+		Process process = new Process();
+		process.StartInfo = startInfo;
+		using (Process process2 = process)
+		{
+			process2.ErrorDataReceived += delegate(object s, DataReceivedEventArgs e)
+			{
+				if (e.Data != null)
+				{
+					lock (stderr)
+					{
+						stderr.AppendLine(e.Data);
+					}
+				}
+			};
+			process2.OutputDataReceived += delegate(object s, DataReceivedEventArgs e)
+			{
+				if (e.Data != null && !(duration <= 0.0))
+				{
+					double num2 = ParseProgressSeconds(e.Data);
+					if (!(num2 < 0.0))
+					{
+						int num3 = (int)Math.Min(95.0, Math.Floor(num2 / duration * 95.0));
+						ShowStatus("检测转场中… " + num3 + "%", num3);
+					}
+				}
+			};
+			process2.Start();
+			process2.BeginOutputReadLine();
+			process2.BeginErrorReadLine();
+			while (!process2.WaitForExit(120))
+			{
+				Application.DoEvents();
+				if (cancelRequested)
+				{
+					TryKill(process2);
+					break;
+				}
+			}
+			process2.WaitForExit();
+			stderrDump = stderr.ToString();
+			if (cancelRequested)
+			{
+				throw new Exception("已取消。");
+			}
+			if (process2.ExitCode != 0)
+			{
+				throw new Exception("ffmpeg 检测失败（退出码 " + process2.ExitCode + "）：\n" + Tail(stderrDump, 800));
+			}
+		}
+		List<Cut> list = new List<Cut>();
+		HashSet<long> hashSet = new HashSet<long>();
+		Regex regex = new Regex("\\bpts:\\s*(-?\\d+)", RegexOptions.CultureInvariant);
+		Regex regex2 = new Regex("\\bpts_time:\\s*([0-9.]+)", RegexOptions.CultureInvariant);
+		string[] array = stderrDump.Split('\n');
+		foreach (string text in array)
+		{
+			if (text.IndexOf("showinfo", StringComparison.Ordinal) < 0)
+			{
+				continue;
+			}
+			Match match = regex.Match(text);
+			Match match2 = regex2.Match(text);
+			long result;
+			if (match.Success && long.TryParse(match.Groups[1].Value, out result) && hashSet.Add(result))
+			{
+				double result2 = 0.0;
+				if (match2.Success)
+				{
+					double.TryParse(match2.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out result2);
+				}
+				list.Add(new Cut
+				{
+					Pts = result,
+					Time = result2
+				});
+			}
+		}
+		return list;
+	}
 
-            var hits = new List<long>();
-            var psi = ProbeStartInfo(ffmpeg, args);
+	private static double ParseProgressSeconds(string line)
+	{
+		string text = null;
+		if (line.StartsWith("out_time_us=", StringComparison.Ordinal))
+		{
+			text = line.Substring("out_time_us=".Length);
+		}
+		else if (line.StartsWith("out_time_ms=", StringComparison.Ordinal))
+		{
+			text = line.Substring("out_time_ms=".Length);
+		}
+		if (text == null)
+		{
+			return -1.0;
+		}
+		long result;
+		if (!long.TryParse(text.Trim(), out result))
+		{
+			return -1.0;
+		}
+		return (double)result / 1000000.0;
+	}
 
-            var p = new Process { StartInfo = psi };
-            p.ErrorDataReceived += (s, e) =>
-            {
-                if (e.Data == null) return;
-                Match m = PtsRx.Match(e.Data);
-                if (m.Success)
-                {
-                    lock (hits) hits.Add(long.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture));
-                }
-            };
-            p.OutputDataReceived += (s, e) =>
-            {
-                if (e.Data == null) return;
-                Match m = OutTimeRx.Match(e.Data);
-                if (m.Success && duration > 0)
-                {
-                    double sec = double.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture) / 1e6;   // us
-                    int pct = (int)Math.Max(0, Math.Min(100, sec / duration * 100));
-                    ShowStatus("检测转场中…", pct);
-                }
-            };
+	private static string Tail(string text, int maxChars)
+	{
+		if (text.Length <= maxChars)
+		{
+			return text;
+		}
+		return "…" + text.Substring(text.Length - maxChars);
+	}
 
-            p.Start();
-            p.BeginErrorReadLine();
-            p.BeginOutputReadLine();
+	private static List<int> MapFrames(string ffprobe, string video, List<Cut> cuts, double fps, int minGap)
+	{
+		string text = RunCapture(ffprobe, "-v error -select_streams v:0 -show_entries packet=pts -of csv=p=0 " + Q(video));
+		List<long> list = new List<long>();
+		string[] array = text.Split('\n');
+		foreach (string text2 in array)
+		{
+			long result;
+			if (long.TryParse(text2.Trim(), out result))
+			{
+				list.Add(result);
+			}
+		}
+		list.Sort();
+		Dictionary<long, int> dictionary = new Dictionary<long, int>();
+		for (int j = 0; j < list.Count; j++)
+		{
+			if (!dictionary.ContainsKey(list[j]))
+			{
+				dictionary[list[j]] = j;
+			}
+		}
+		SortedSet<int> sortedSet = new SortedSet<int>();
+		sortedSet.Add(0);
+		foreach (Cut cut in cuts)
+		{
+			int value = -1;
+			if (!dictionary.TryGetValue(cut.Pts, out value))
+			{
+				if (list.Count > 0)
+				{
+					value = NearestIndex(list, cut.Pts);
+				}
+				else if (fps > 0.0 && cut.Time >= 0.0)
+				{
+					value = (int)Math.Round(cut.Time * fps);
+				}
+			}
+			if (value >= 0)
+			{
+				sortedSet.Add(value);
+			}
+		}
+		List<int> list2 = new List<int>();
+		list2.Add(0);
+		int num = Math.Max(1, minGap);
+		foreach (int item in sortedSet)
+		{
+			if (item - list2[list2.Count - 1] >= num)
+			{
+				list2.Add(item);
+			}
+		}
+		return list2;
+	}
 
-            while (!p.HasExited)
-            {
-                if (_cancelRequested) TryKill(p);
-                Application.DoEvents();
-                Thread.Sleep(50);
-            }
-            p.WaitForExit();
+	private static int NearestIndex(List<long> sorted, long target)
+	{
+		int num = 0;
+		int num2 = sorted.Count - 1;
+		if (num2 < 0)
+		{
+			return -1;
+		}
+		while (num < num2)
+		{
+			int num3 = (num + num2) / 2;
+			if (sorted[num3] < target)
+			{
+				num = num3 + 1;
+			}
+			else
+			{
+				num2 = num3;
+			}
+		}
+		if (num > 0 && Math.Abs(sorted[num - 1] - target) <= Math.Abs(sorted[num] - target))
+		{
+			return num - 1;
+		}
+		return num;
+	}
 
-            if (_cancelRequested) return hits;
-            if (p.ExitCode != 0 && hits.Count == 0)
-                throw new InvalidOperationException("ffmpeg 检测失败（退出码 " + p.ExitCode + "）。");
-            return hits;
-        }
+	private static string BuildOutputPath(string video)
+	{
+		string directoryName = Path.GetDirectoryName(video);
+		string text = Path.GetFileNameWithoutExtension(video) + "_keyframes.txt";
+		if (string.IsNullOrEmpty(directoryName))
+		{
+			return text;
+		}
+		return Path.Combine(directoryName, text);
+	}
 
-        private static void TryKill(Process p)
-        {
-            try { if (!p.HasExited) p.Kill(); } catch { }
-        }
+	private static void WriteKeyframes(string path, List<int> frames)
+	{
+		StringBuilder stringBuilder = new StringBuilder();
+		stringBuilder.Append("# keyframe format v1\r\n");
+		stringBuilder.Append("fps 0\r\n");
+		foreach (int frame in frames)
+		{
+			stringBuilder.Append(frame.ToString(CultureInfo.InvariantCulture)).Append("\r\n");
+		}
+		try
+		{
+			File.WriteAllText(path, stringBuilder.ToString(), Encoding.ASCII);
+		}
+		catch (UnauthorizedAccessException)
+		{
+			string path2 = Path.Combine(Path.GetTempPath(), Path.GetFileNameWithoutExtension(path) + "_keyframes.txt");
+			File.WriteAllText(path2, stringBuilder.ToString(), Encoding.ASCII);
+		}
+	}
 
-        // ---------------- 帧号映射 ----------------
+	private static IntPtr FindAegisubWindow(string assName)
+	{
+		Process[] processesByName = Process.GetProcessesByName("aegisub");
+		if (processesByName.Length == 0)
+		{
+			return IntPtr.Zero;
+		}
+		List<KeyValuePair<IntPtr, string>> found = new List<KeyValuePair<IntPtr, string>>();
+		Process[] array = processesByName;
+		foreach (Process process in array)
+		{
+			uint pid = (uint)process.Id;
+			IntPtr intPtr = new IntPtr(process.Id);
+			EnumWindows(delegate(IntPtr hwnd, IntPtr lParam)
+			{
+				uint pid2;
+				GetWindowThreadProcessId(hwnd, out pid2);
+				if (pid2 != pid)
+				{
+					return true;
+				}
+				if (!IsWindowVisible(hwnd))
+				{
+					return true;
+				}
+				if (ClassOf(hwnd) != "wxWindowNR")
+				{
+					return true;
+				}
+				found.Add(new KeyValuePair<IntPtr, string>(hwnd, TitleOf(hwnd)));
+				return true;
+			}, IntPtr.Zero);
+		}
+		if (found.Count == 0)
+		{
+			return IntPtr.Zero;
+		}
+		IntPtr foregroundWindow = GetForegroundWindow();
+		foreach (KeyValuePair<IntPtr, string> item in found)
+		{
+			if (item.Key == foregroundWindow)
+			{
+				return item.Key;
+			}
+		}
+		if (found.Count == 1)
+		{
+			return found[0].Key;
+		}
+		if (!string.IsNullOrEmpty(assName))
+		{
+			foreach (KeyValuePair<IntPtr, string> item2 in found)
+			{
+				if (item2.Value.IndexOf(assName, StringComparison.OrdinalIgnoreCase) >= 0)
+				{
+					return item2.Key;
+				}
+			}
+		}
+		return found[0].Key;
+	}
 
-        private static List<int> MapFrames(List<long> scenePts, List<long> packetPts, double fps, int minGap)
-        {
-            var frames = new List<int>();
-            int last = int.MinValue;
-            foreach (long pts in scenePts)
-            {
-                int index = packetPts.Count > 0 ? NearestIndex(packetPts, pts) : (int)Math.Round(FrameOf(pts, fps));
-                if (index < 0) index = 0;
-                if (frames.Count > 0 && index - last < Math.Max(1, minGap)) continue;
-                frames.Add(index);
-                last = index;
-            }
-            return frames;
-        }
+	private static bool LoadKeyframes(IntPtr aegisub, string keyframesPath, out string error)
+	{
+		error = null;
+		uint num = FindMenuCommand(aegisub, "打开关键帧", "Open Keyframes");
+		Log("menu command id=" + num);
+		if (num == 0)
+		{
+			error = "没能在 Aegisub 菜单里找到「打开关键帧」。当前界面语言可能不是中文或英文。";
+			return false;
+		}
+		uint pid;
+		GetWindowThreadProcessId(aegisub, out pid);
+		PostMessage(aegisub, 273u, new IntPtr(num), IntPtr.Zero);
+		IntPtr intPtr = WaitForFileDialog(pid, 6000);
+		Log("dialog=" + intPtr.ToInt64());
+		if (intPtr == IntPtr.Zero)
+		{
+			error = "「打开关键帧」对话框没有出现。请重试，或手动载入生成的关键帧文件。";
+			return false;
+		}
+		IntPtr intPtr2 = FindFileNameEdit(intPtr);
+		Log("edit=" + intPtr2.ToInt64());
+		if (intPtr2 == IntPtr.Zero)
+		{
+			error = "没能找到对话框里的文件名输入框。";
+			return false;
+		}
+		if (!SetTextVerified(intPtr2, keyframesPath))
+		{
+			Log("WARN: readback mismatch: [" + TitleOf(intPtr2) + "]");
+		}
+		IntPtr intPtr3 = FindOpenButton(intPtr);
+		Log("button=" + intPtr3.ToInt64());
+		if (intPtr3 == IntPtr.Zero)
+		{
+			error = "没能找到对话框里的「打开」按钮。";
+			return false;
+		}
+		SendMessage(intPtr3, 245u, IntPtr.Zero, IntPtr.Zero);
+		if (!WaitDialogClosed(intPtr, 6000))
+		{
+			error = "对话框没有关闭，关键帧可能没有载入成功。";
+			return false;
+		}
+		Log("loaded ok");
+		return true;
+	}
 
-        private static double FrameOf(long pts, double fps)
-        {
-            // 没有 packet 表时的退路：showinfo 的 pts 以 1/90000 秒为单位
-            return pts / 90000.0 * fps;
-        }
+	private static uint FindMenuCommand(IntPtr hwnd, params string[] names)
+	{
+		IntPtr menu = GetMenu(hwnd);
+		if (menu == IntPtr.Zero)
+		{
+			return 0u;
+		}
+		return WalkMenu(menu, names);
+	}
 
-        private static int NearestIndex(List<long> sorted, long value)
-        {
-            int lo = 0, hi = sorted.Count - 1;
-            if (hi < 0) return -1;
-            while (lo < hi)
-            {
-                int mid = (lo + hi) / 2;
-                if (sorted[mid] < value) lo = mid + 1; else hi = mid;
-            }
-            int best = lo;
-            if (best > 0 && Math.Abs(sorted[best - 1] - value) <= Math.Abs(sorted[best] - value)) best--;
-            return best;
-        }
+	private static uint WalkMenu(IntPtr menu, string[] names)
+	{
+		int menuItemCount = GetMenuItemCount(menu);
+		for (int i = 0; i < menuItemCount; i++)
+		{
+			StringBuilder stringBuilder = new StringBuilder(512);
+			GetMenuString(menu, (uint)i, stringBuilder, stringBuilder.Capacity, 1024u);
+			string text = stringBuilder.ToString().Replace("&", string.Empty);
+			IntPtr subMenu = GetSubMenu(menu, i);
+			if (subMenu != IntPtr.Zero)
+			{
+				uint num = WalkMenu(subMenu, names);
+				if (num != 0)
+				{
+					return num;
+				}
+				continue;
+			}
+			uint menuItemID = GetMenuItemID(menu, i);
+			if (menuItemID == 0 || menuItemID == uint.MaxValue)
+			{
+				continue;
+			}
+			foreach (string value in names)
+			{
+				if (text.IndexOf(value, StringComparison.OrdinalIgnoreCase) >= 0)
+				{
+					return menuItemID;
+				}
+			}
+		}
+		return 0u;
+	}
 
-        // ---------------- 输出 ----------------
+	private static IntPtr WaitForFileDialog(uint pid, int timeoutMs)
+	{
+		Stopwatch stopwatch = Stopwatch.StartNew();
+		while (stopwatch.ElapsedMilliseconds < timeoutMs)
+		{
+			IntPtr found = IntPtr.Zero;
+			EnumWindows(delegate(IntPtr hwnd, IntPtr lParam)
+			{
+				uint pid2;
+				GetWindowThreadProcessId(hwnd, out pid2);
+				if (pid2 != pid)
+				{
+					return true;
+				}
+				if (!IsWindowVisible(hwnd))
+				{
+					return true;
+				}
+				if (ClassOf(hwnd) != "#32770")
+				{
+					return true;
+				}
+				if (FindWindowEx(hwnd, IntPtr.Zero, "ComboBoxEx32", null) == IntPtr.Zero)
+				{
+					return true;
+				}
+				found = hwnd;
+				return false;
+			}, IntPtr.Zero);
+			if (found != IntPtr.Zero)
+			{
+				return found;
+			}
+			Thread.Sleep(100);
+			Application.DoEvents();
+		}
+		return IntPtr.Zero;
+	}
 
-        private static string BuildOutputPath(string ass)
-        {
-            if (!string.IsNullOrEmpty(ass) && File.Exists(ass))
-            {
-                string dir = Path.GetDirectoryName(ass);
-                string name = Path.GetFileNameWithoutExtension(ass);
-                return Path.Combine(dir ?? ".", name + "_keyframes.txt");
-            }
-            return Path.Combine(Path.GetDirectoryName(Path.GetTempPath()) ?? ".", "keyframes.txt");
-        }
+	private static bool WaitDialogClosed(IntPtr dialog, int timeoutMs)
+	{
+		Stopwatch stopwatch = Stopwatch.StartNew();
+		while (stopwatch.ElapsedMilliseconds < timeoutMs)
+		{
+			if (!IsWindow(dialog))
+			{
+				return true;
+			}
+			Thread.Sleep(100);
+			Application.DoEvents();
+		}
+		return !IsWindow(dialog);
+	}
 
-        private static bool WriteKeyframes(string path, double fps, List<int> frames)
-        {
-            try
-            {
-                var sb = new StringBuilder();
-                sb.Append("# keyframe format v1\n");
-                sb.Append("fps ").Append(fps.ToString("0.######", CultureInfo.InvariantCulture)).Append('\n');
-                foreach (int f in frames) sb.Append(f).Append('\n');
-                File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));
-                return true;
-            }
-            catch { return false; }
-        }
+	private static IntPtr FindFileNameEdit(IntPtr dialog)
+	{
+		IntPtr intPtr = FindWindowEx(dialog, IntPtr.Zero, "ComboBoxEx32", null);
+		if (intPtr != IntPtr.Zero)
+		{
+			IntPtr intPtr2 = FindWindowEx(intPtr, IntPtr.Zero, "ComboBox", null);
+			if (intPtr2 != IntPtr.Zero)
+			{
+				IntPtr intPtr3 = FindWindowEx(intPtr2, IntPtr.Zero, "Edit", null);
+				if (intPtr3 != IntPtr.Zero)
+				{
+					return intPtr3;
+				}
+			}
+			IntPtr intPtr4 = FindWindowEx(intPtr, IntPtr.Zero, "Edit", null);
+			if (intPtr4 != IntPtr.Zero)
+			{
+				return intPtr4;
+			}
+		}
+		return IntPtr.Zero;
+	}
 
-        // ---------------- 交给 Aegisub ----------------
+	private static IntPtr FindOpenButton(IntPtr dialog)
+	{
+		IntPtr result = IntPtr.Zero;
+		EnumChildWindows(dialog, delegate(IntPtr hwnd, IntPtr lParam)
+		{
+			if (GetParent(hwnd) != dialog)
+			{
+				return true;
+			}
+			if (ClassOf(hwnd) != "Button")
+			{
+				return true;
+			}
+			string text = TitleOf(hwnd).Replace("&", string.Empty);
+			if (text.IndexOf("打开", StringComparison.Ordinal) >= 0 || text.IndexOf("Open", StringComparison.OrdinalIgnoreCase) >= 0)
+			{
+				result = hwnd;
+				return false;
+			}
+			return true;
+		}, IntPtr.Zero);
+		return result;
+	}
 
-        private static bool TryLoadIntoAegisub(string ass, string keyframesPath)
-        {
-            IntPtr hwnd = FindAegisubWindow(ass);
-            if (hwnd == IntPtr.Zero) return false;
+	private static bool SetTextVerified(IntPtr hwnd, string text)
+	{
+		for (int i = 0; i < 8; i++)
+		{
+			try
+			{
+				AutomationElement automationElement = AutomationElement.FromHandle(hwnd);
+				object patternObject;
+				if (automationElement.TryGetCurrentPattern(ValuePattern.Pattern, out patternObject))
+				{
+					((ValuePattern)patternObject).SetValue(text);
+				}
+			}
+			catch (Exception ex)
+			{
+				Log("uia attempt " + i + ": " + ex.Message);
+			}
+			Thread.Sleep(120);
+			if (TitleOf(hwnd) == text)
+			{
+				return true;
+			}
+			try
+			{
+				SetWindowText(hwnd, text);
+			}
+			catch
+			{
+			}
+			Thread.Sleep(120);
+			if (TitleOf(hwnd) == text)
+			{
+				return true;
+			}
+		}
+		return false;
+	}
 
-            IntPtr menu = GetMenu(hwnd);
-            if (menu == IntPtr.Zero) return false;
+	private static void CreateForm()
+	{
+		form = new Form();
+		form.Text = "转场关键帧";
+		form.FormBorderStyle = FormBorderStyle.FixedDialog;
+		form.MaximizeBox = false;
+		form.MinimizeBox = false;
+		form.StartPosition = FormStartPosition.CenterScreen;
+		form.ClientSize = new Size(420, 118);
+		statusLabel = new Label();
+		statusLabel.AutoSize = false;
+		statusLabel.Bounds = new Rectangle(12, 12, 396, 42);
+		statusLabel.Text = "准备中…";
+		bar = new ProgressBar();
+		bar.Bounds = new Rectangle(12, 56, 396, 20);
+		bar.Minimum = 0;
+		bar.Maximum = 100;
+		Button button = new Button();
+		button.Text = "取消";
+		button.Bounds = new Rectangle(330, 84, 78, 24);
+		button.Click += delegate
+		{
+			cancelRequested = true;
+		};
+		form.Controls.Add(statusLabel);
+		form.Controls.Add(bar);
+		form.Controls.Add(button);
+		form.Show();
+		Application.DoEvents();
+	}
 
-            int cmd = FindMenuCommand(menu, "Open Keyframes", 0);
-            if (cmd < 0) cmd = FindMenuCommand(menu, "打开关键帧", 0);
-            if (cmd < 0) return false;
+	private static void ShowStatus(string text, int percent)
+	{
+		if (form != null)
+		{
+			statusLabel.Text = text;
+			bar.Value = Math.Max(0, Math.Min(100, percent));
+			Application.DoEvents();
+		}
+	}
 
-            PostMessage(hwnd, WM_COMMAND, new IntPtr(cmd), IntPtr.Zero);
+	private static void HideForm()
+	{
+		if (form != null)
+		{
+			form.Hide();
+		}
+		Application.DoEvents();
+	}
 
-            IntPtr dialog;
-            if (!WaitForFileDialog(out dialog, 4000)) return false;
+	private static void CloseForm()
+	{
+		if (form != null)
+		{
+			try
+			{
+				form.Close();
+				form.Dispose();
+			}
+			catch
+			{
+			}
+			form = null;
+		}
+	}
 
-            Thread.Sleep(350);
-            if (!FillFileName(dialog, keyframesPath))
-            {
-                try { Clipboard.SetText(keyframesPath); } catch { }
-                MessageBox.Show(
-                    "关键帧已生成：\n" + keyframesPath + "\n\n" +
-                    "这个 Aegisub 的文件对话框不接受程序写入路径，已把路径复制到剪贴板。\n" +
-                    "在对话框里按 Ctrl+V，再回车即可。",
-                    "生成并加载转场关键帧", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                return false;
-            }
+	[DllImport("user32.dll")]
+	private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
 
-            IntPtr open = FindOpenButton(dialog);
-            if (open != IntPtr.Zero) PostMessage(open, BM_CLICK, IntPtr.Zero, IntPtr.Zero);
+	[DllImport("user32.dll")]
+	private static extern bool EnumChildWindows(IntPtr parent, EnumWindowsProc callback, IntPtr lParam);
 
-            for (int i = 0; i < 60; i++)
-            {
-                Thread.Sleep(100);
-                if (!IsWindow(dialog)) return true;
-            }
-            return false;
-        }
-        private const uint WM_COMMAND = 0x0111;
-        private const uint BM_CLICK = 0x00F5;
-        private const uint MF_BYPOSITION = 0x400;
+	[DllImport("user32.dll")]
+	private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
 
-        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-        private static extern IntPtr GetMenu(IntPtr hWnd);
-        [DllImport("user32.dll")]
-        private static extern IntPtr GetSubMenu(IntPtr hMenu, int pos);
-        [DllImport("user32.dll")]
-        private static extern int GetMenuItemCount(IntPtr hMenu);
-        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-        private static extern int GetMenuString(IntPtr hMenu, uint id, StringBuilder text, int max, uint flags);
-        [DllImport("user32.dll")]
-        private static extern uint GetMenuItemID(IntPtr hMenu, int pos);
-        [DllImport("user32.dll")]
-        private static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
-        [DllImport("user32.dll")]
-        private static extern IntPtr SendMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
-        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-        private static extern bool SetWindowText(IntPtr hWnd, string text);
-        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-        private static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int max);
-        [DllImport("user32.dll")]
-        private static extern bool EnumWindows(EnumWindowsProc cb, IntPtr lParam);
-        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-        private static extern int GetClassName(IntPtr hWnd, StringBuilder text, int max);
-        [DllImport("user32.dll")]
-        private static extern bool IsWindowVisible(IntPtr hWnd);
-        [DllImport("user32.dll")]
-        private static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string title);
-        [DllImport("user32.dll")]
-        private static extern bool IsWindow(IntPtr hWnd);
+	[DllImport("user32.dll", CharSet = CharSet.Unicode)]
+	private static extern int GetClassName(IntPtr hwnd, StringBuilder text, int count);
 
-        private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+	[DllImport("user32.dll", CharSet = CharSet.Unicode)]
+	private static extern int GetWindowText(IntPtr hwnd, StringBuilder text, int count);
 
-        private static IntPtr FindAegisubWindow(string ass)
-        {
-            IntPtr found = IntPtr.Zero;
-            string want = string.IsNullOrEmpty(ass) ? "" : Path.GetFileName(ass);
-            EnumWindows((h, l) =>
-            {
-                if (!IsWindowVisible(h)) return true;
-                var cls = new StringBuilder(256);
-                GetClassName(h, cls, cls.Capacity);
-                var title = new StringBuilder(512);
-                GetWindowText(h, title, title.Capacity);
-                string t = title.ToString();
-                bool isAegisub = cls.ToString().IndexOf("Aegisub", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                 t.IndexOf("Aegisub", StringComparison.OrdinalIgnoreCase) >= 0;
-                if (isAegisub && (want.Length == 0 || t.IndexOf(want, StringComparison.OrdinalIgnoreCase) >= 0))
-                {
-                    found = h;
-                    return false;
-                }
-                return true;
-            }, IntPtr.Zero);
-            return found;
-        }
+	[DllImport("user32.dll")]
+	private static extern bool IsWindowVisible(IntPtr hwnd);
 
-        /// <summary>递归遍历菜单树找命令（原版 WalkMenu 的做法）。</summary>
-        private static int FindMenuCommand(IntPtr menu, string text, int depth)
-        {
-            if (depth > 4) return -1;
-            int count = GetMenuItemCount(menu);
-            for (int i = 0; i < count; i++)
-            {
-                IntPtr sub = GetSubMenu(menu, i);
-                if (sub == IntPtr.Zero) continue;
-                int subCount = GetMenuItemCount(sub);
-                for (int j = 0; j < subCount; j++)
-                {
-                    var sb = new StringBuilder(256);
-                    GetMenuString(sub, (uint)j, sb, sb.Capacity, MF_BYPOSITION);
-                    string label = sb.ToString().Replace("&", "");
-                    if (label.IndexOf(text, StringComparison.OrdinalIgnoreCase) >= 0)
-                    {
-                        uint id = GetMenuItemID(sub, j);
-                        if (id != 0xFFFFFFFF && id != 0) return (int)id;
-                    }
-                    IntPtr deeper = GetSubMenu(sub, j);
-                    if (deeper != IntPtr.Zero)
-                    {
-                        int hit = FindMenuCommand(deeper, text, depth + 1);
-                        if (hit >= 0) return hit;
-                    }
-                }
-            }
-            return -1;
-        }
+	[DllImport("user32.dll")]
+	private static extern bool IsWindow(IntPtr hwnd);
 
-        private static bool WaitForFileDialog(out IntPtr dialog, int timeoutMs)
-        {
-            int waited = 0;
-            while (waited < timeoutMs)
-            {
-                IntPtr d = FindWindowEx(IntPtr.Zero, IntPtr.Zero, "#32770", null);
-                if (d != IntPtr.Zero) { dialog = d; return true; }
-                Thread.Sleep(100);
-                waited += 100;
-            }
-            dialog = IntPtr.Zero;
-            return false;
-        }
+	[DllImport("user32.dll")]
+	private static extern IntPtr GetForegroundWindow();
 
+	[DllImport("user32.dll")]
+	private static extern IntPtr GetParent(IntPtr hwnd);
 
-        /// <summary>把路径写进文件名控件，写进去读回来一致才算成功。</summary>
-        private static bool FillFileName(IntPtr dialog, string path)
-        {
-            IntPtr comboEx = FindWindowEx(dialog, IntPtr.Zero, "ComboBoxEx32", null);
-            while (comboEx != IntPtr.Zero)
-            {
-                IntPtr combo = FindWindowEx(comboEx, IntPtr.Zero, "ComboBox", null);
-                if (combo != IntPtr.Zero)
-                {
-                    IntPtr inner = FindWindowEx(combo, IntPtr.Zero, "Edit", null);
-                    if (inner != IntPtr.Zero && TrySetText(inner, path)) return true;
-                }
-                comboEx = FindWindowEx(dialog, comboEx, "ComboBoxEx32", null);
-            }
-            IntPtr edit = FindWindowEx(dialog, IntPtr.Zero, "Edit", null);
-            while (edit != IntPtr.Zero)
-            {
-                if (TrySetText(edit, path)) return true;
-                edit = FindWindowEx(dialog, edit, "Edit", null);
-            }
-            return false;
-        }
+	[DllImport("user32.dll", CharSet = CharSet.Unicode)]
+	private static extern IntPtr FindWindowEx(IntPtr parent, IntPtr childAfter, string className, string windowName);
 
-        private static bool TrySetText(IntPtr edit, string path)
-        {
-            for (int i = 0; i < 2; i++)
-            {
-                SetWindowText(edit, path);
-                Thread.Sleep(60);
-                var sb = new StringBuilder(1024);
-                GetWindowText(edit, sb, sb.Capacity);
-                if (sb.ToString() == path) return true;
-            }
-            return false;
-        }
-        /// <summary>文件名输入框：优先走 ComboBoxEx32 → ComboBox → Edit，找不到再退回第一个 Edit。</summary>
-        private static IntPtr FindFileNameEdit(IntPtr dialog)
-        {
-            IntPtr comboEx = FindWindowEx(dialog, IntPtr.Zero, "ComboBoxEx32", null);
-            if (comboEx != IntPtr.Zero)
-            {
-                IntPtr combo = FindWindowEx(comboEx, IntPtr.Zero, "ComboBox", null);
-                if (combo != IntPtr.Zero)
-                {
-                    IntPtr inner = FindWindowEx(combo, IntPtr.Zero, "Edit", null);
-                    if (inner != IntPtr.Zero) return inner;
-                }
-            }
-            IntPtr edit = FindWindowEx(dialog, IntPtr.Zero, "Edit", null);
-            IntPtr first = edit;
-            while (edit != IntPtr.Zero)
-            {
-                var txt = new StringBuilder(512);
-                GetWindowText(edit, txt, txt.Capacity);
-                if (txt.ToString().Length > 0) return edit;
-                edit = FindWindowEx(dialog, edit, "Edit", null);
-            }
-            return first;
-        }
+	[DllImport("user32.dll")]
+	private static extern IntPtr GetMenu(IntPtr hwnd);
 
-        private static IntPtr FindOpenButton(IntPtr dialog)
-        {
-            var sb = new StringBuilder(64);
-            IntPtr btn = FindWindowEx(dialog, IntPtr.Zero, "Button", null);
-            while (btn != IntPtr.Zero)
-            {
-                GetWindowText(btn, sb, sb.Capacity);
-                string t = sb.ToString();
-                if (t.StartsWith("Open", StringComparison.OrdinalIgnoreCase) || t.StartsWith("打开"))
-                    return btn;
-                btn = FindWindowEx(dialog, btn, "Button", null);
-            }
-            return IntPtr.Zero;
-        }
+	[DllImport("user32.dll")]
+	private static extern IntPtr GetSubMenu(IntPtr menu, int position);
 
-        /// <summary>写入后读回校验，防止对话框还没准备好就点 Open。</summary>
-        private static bool SetTextVerified(IntPtr edit, string text)
-        {
-            for (int i = 0; i < 3; i++)
-            {
-                SetWindowText(edit, text);
-                Thread.Sleep(60);
-                var sb = new StringBuilder(1024);
-                GetWindowText(edit, sb, sb.Capacity);
-                if (sb.ToString() == text) return true;
-            }
-            return false;
-        }
+	[DllImport("user32.dll")]
+	private static extern int GetMenuItemCount(IntPtr menu);
 
-        // ---------------- 状态窗口 ----------------
+	[DllImport("user32.dll", CharSet = CharSet.Unicode)]
+	private static extern int GetMenuString(IntPtr menu, uint item, StringBuilder text, int count, uint flags);
 
-        private static Form _form;
-        private static Label _label;
-        private static ProgressBar _bar;
+	[DllImport("user32.dll")]
+	private static extern uint GetMenuItemID(IntPtr menu, int position);
 
-        private static void ShowStatus(string text, int percent)
-        {
-            if (Cli)
-            {
-                Console.WriteLine("[status] " + text + (percent > 0 ? " " + percent + "%" : ""));
-                return;
-            }
-            if (_form == null) BuildForm();
-            if (_label != null) _label.Text = text;
-            if (_bar != null) _bar.Value = Math.Max(0, Math.Min(100, percent));
-            Application.DoEvents();
-        }
+	[DllImport("user32.dll")]
+	private static extern bool PostMessage(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
 
-        private static void BuildForm()
-        {
-            _form = new Form
-            {
-                Text = "生成并加载转场关键帧",
-                ClientSize = new System.Drawing.Size(400, 130),
-                FormBorderStyle = FormBorderStyle.FixedDialog,
-                StartPosition = FormStartPosition.CenterScreen,
-                MaximizeBox = false,
-                MinimizeBox = false,
-                TopMost = true
-            };
-            _label = new Label
-            {
-                Text = "准备中…",
-                Left = 16,
-                Top = 16,
-                Width = 368,
-                Height = 24
-            };
-            _bar = new ProgressBar
-            {
-                Left = 16,
-                Top = 48,
-                Width = 368,
-                Height = 18,
-                Minimum = 0,
-                Maximum = 100
-            };
-            var cancel = new Button
-            {
-                Text = "取消",
-                Left = 304,
-                Top = 84,
-                Width = 80,
-                Height = 28
-            };
-            cancel.Click += delegate { _cancelRequested = true; };
-            _form.Controls.Add(_label);
-            _form.Controls.Add(_bar);
-            _form.Controls.Add(cancel);
-            _form.Show();
-        }
+	[DllImport("user32.dll")]
+	private static extern IntPtr SendMessage(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
 
-        private static void HideForm()
-        {
-            if (Cli) return;
-            if (_form != null) { _form.Hide(); _form.Dispose(); _form = null; }
-        }
+	[DllImport("user32.dll", CharSet = CharSet.Unicode)]
+	private static extern bool SetWindowText(IntPtr hwnd, string text);
 
-        private static int Fail(string message)
-        {
-            HideForm();
-            if (Cli) { Console.WriteLine("[error] " + message); return 1; }
-            MessageBox.Show(message, "生成并加载转场关键帧", MessageBoxButtons.OK, MessageBoxIcon.Error);
-            return 1;
-        }
-    }
+	private static string ClassOf(IntPtr hwnd)
+	{
+		StringBuilder stringBuilder = new StringBuilder(256);
+		GetClassName(hwnd, stringBuilder, stringBuilder.Capacity);
+		return stringBuilder.ToString();
+	}
+
+	private static string TitleOf(IntPtr hwnd)
+	{
+		StringBuilder stringBuilder = new StringBuilder(512);
+		GetWindowText(hwnd, stringBuilder, stringBuilder.Capacity);
+		return stringBuilder.ToString();
+	}
 }
-
-
-
-
 

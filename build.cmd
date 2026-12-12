@@ -11,18 +11,16 @@ if not exist "%CSC%" (
   exit /b 1
 )
 
+set "GAC=%WINDIR%\Microsoft.NET\assembly\GAC_MSIL"
+set "UIA1=%GAC%\UIAutomationClient\v4.0_4.0.0.0__31bf3856ad364e35\UIAutomationClient.dll"
+set "UIA2=%GAC%\UIAutomationTypes\v4.0_4.0.0.0__31bf3856ad364e35\UIAutomationTypes.dll"
+
 if not exist bin mkdir bin
 
 "%CSC%" /nologo /target:winexe /platform:anycpu /optimize+ /codepage:65001 ^
   /out:bin\AegisubSceneKeyframes.exe ^
   /r:System.dll /r:System.Core.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll ^
-  src\AegisubSceneKeyframes.cs
-if errorlevel 1 goto :err
-
-rem 附带一个控制台版，方便 --cli 自测
-"%CSC%" /nologo /target:exe /platform:anycpu /optimize+ /codepage:65001 ^
-  /out:bin\AegisubSceneKeyframes-cli.exe ^
-  /r:System.dll /r:System.Core.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll ^
+  /r:"%UIA1%" /r:"%UIA2%" ^
   src\AegisubSceneKeyframes.cs
 if errorlevel 1 goto :err
 
